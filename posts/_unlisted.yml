@@ -1,0 +1,14 @@
+# Shared settings for unlisted posts: published at their URL, for sharing by
+# link, but not in the home page listing, categories, RSS feed or site search,
+# and search engines are asked not to index them. Not private.
+#
+# In the post's own header (both lines; the listing only sees the first there):
+#   unlisted: true
+#   metadata-files: [../_unlisted.yml]
+#
+# To list the post, delete both lines. The URL does not change.
+search: false
+format:
+  html:
+    include-in-header:
+      text: '<meta name="robots" content="noindex">'
