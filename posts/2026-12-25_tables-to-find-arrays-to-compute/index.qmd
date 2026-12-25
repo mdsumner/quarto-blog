@@ -1,9 +1,8 @@
 ---
 title: "Tables to find, arrays to compute"
 description: >
-  One question about 45 years of sea surface temperature, answered by crossing
-  between tidy tables and lazy arrays, in R. The crossing point has been in
-  base R all along.
+  A question posed to 45 years of sea surface temperature, answered by crossing
+  between tidy tables and lazy arrays, in R. That crossing point is in base R. 
 author: "Michael Sumner"
 date: "2026-12-25"
 categories: [code, arrays, tables, zarr, altarr, news]
@@ -19,11 +18,9 @@ knitr::opts_chunk$set(message = FALSE, warning = FALSE)
 options(pillar.width = 80, width = 80)
 ```
 
-At posit::conf this year Travis Gerke gave a very good talk, [Quack to the Future](https://www.youtube.com/watch?v=6WXJiozlzS4), about [DuckLake](https://ducklake.select/) from R. Your tables live as Parquet files, a small database keeps track of which files make up which version, and every write is a commit with an author and a message. You drive it with dplyr.
+At posit::conf this year Travis Gerke presented [Quack to the Future](https://www.youtube.com/watch?v=6WXJiozlzS4), about [DuckLake](https://ducklake.select/) from R. Your tables live as Parquet files, a small database keeps track of which files make up which version, and every write is a commit with an author and a message. The interaction is via dplyr.
 
-I work mostly with gridded data from oceans and ice, and I recognised all of it. [Icechunk](https://icechunk.io/) does much the same for arrays: files in object storage, a catalog that says what is where, and versioned commits. Two communities have arrived at one architecture from opposite directions.
-
-They still talk past each other. Very coarsely, one side holds that everything is a tidy table, and the other that everything is an array. I've [written about the theory](../2026-10-13_tensors-tables-four-layers/) of where that line falls. This post is the practical companion: one small question, answered in R, using whichever side is better at each step.
+I work with gridded ocean data, and my immediate reaction was that [Icechunk](https://icechunk.io/) is the same architecture for arrays: files in object storage, a catalog tracking what and where, and work proceeding via versioned commits. Two communities have arrived at one architecture from opposite directions. I've [written about the theory](../2026-10-13_tensors-tables-four-layers/) of where the line between tables and arrays falls. This post is the practical companion: one small question, answered in R, using whichever side is better at each step.
 
 The question: **how has the mid-February sea surface temperature around Tasmania changed since 1982?**
 
@@ -75,7 +72,11 @@ The tidy instinct is to keep going: one row per observation, with columns for lo
 1440 * 720 * length(sst_dates)  # the whole series
 ```
 
-Size isn't the main objection, since DuckDB can cope with billions of rows. What bothers me is that the coordinates are the same million pairs repeated every day, when an origin and a step would generate them all. The table has also lost track of *neighbours*. In a grid, the next cell along is index plus one. In a long table it's a join.
+Size is the obvious objection, but the weaker one. It is the cost of storing decoded values, and DuckDB can cope with billions of rows. The deeper problem is structure. A grid's geometry is a circle of facts that imply one another: extent, shape, origin, step. You store some and derive the rest, but you use all of them.
+
+How much has to be said outright varies. A regular grid needs only that circle. A rectilinear one adds a coordinate array for each axis. A curvilinear one has two 2D arrays, longitude and latitude, one pair per cell and shared across every other dimension. In the most general case every value has a coordinate of its own, and that is a table. Each of these is more explicit than the last, and each still relies on the shape to say how the pieces line up. A long table is the last case applied to everything. It repeats the same million coordinate pairs on every day whether the grid needed them or not, and it forgets which case it was. The shape can only be inferred back by sorting and counting, and a window cut from the grid can't reliably be placed back in the larger one it came from.
+
+The table has also lost track of *neighbours*. In a grid, the next cell along is index plus one. In a long table it's a join.
 
 So I stop one step earlier. The tidy unit here is the *field*, a whole day's grid, and that is what each row of the catalog describes.
 
@@ -196,7 +197,7 @@ series |> select(place, date, i, j, k, sst)
 altarr_stats(sst)[c("fetch_calls", "chunks_fetched")]
 ```
 
-Look at `sst[cbind(i, j, k)]`, sitting inside a `mutate()`. Indexing an array by a matrix is an old and underused part of base R: each row of the matrix is a key, and you get one value back per row. That is very nearly a left join, with the array as the right-hand table and its key columns computed instead of stored.
+Look at `sst[cbind(i, j, k)]`, sitting inside a `mutate()`. R has always had arrays and strong indexing, and indexing an array by a matrix is an old and underused part of it: each row of the matrix is a key, and you get one value back per row. That is very nearly a left join, with the array as the right-hand table and its key columns computed instead of stored.
 
 R also hands the lazy array all of those keys at once. altarr could work out which chunks were needed and fetch them together, in a single call.
 
