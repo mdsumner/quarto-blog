@@ -1,5 +1,6 @@
 project:
   type: website
+  post-render: R/write-redirects.R
 website:
   title: "hypertidy"
   site-url: https://hypertidy.org

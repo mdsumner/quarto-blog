@@ -1,0 +1,289 @@
+---
+title: "Tables to find, arrays to compute"
+description: >
+  One question about 45 years of sea surface temperature, answered by crossing
+  between tidy tables and lazy arrays, in R. The crossing point has been in
+  base R all along.
+author: "Michael Sumner"
+date: "2026-12-25"
+categories: [code, arrays, tables, zarr, altarr, news]
+llm: co-written
+unlisted: true
+metadata-files: [../_unlisted.yml]
+---
+
+```{r}
+#| label: setup
+#| include: false
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+options(pillar.width = 80, width = 80)
+```
+
+At posit::conf this year Travis Gerke gave a very good talk, [Quack to the Future](https://www.youtube.com/watch?v=6WXJiozlzS4), about [DuckLake](https://ducklake.select/) from R. Your tables live as Parquet files, a small database keeps track of which files make up which version, and every write is a commit with an author and a message. You drive it with dplyr.
+
+I work mostly with gridded data from oceans and ice, and I recognised all of it. [Icechunk](https://icechunk.io/) does much the same for arrays: files in object storage, a catalog that says what is where, and versioned commits. Two communities have arrived at one architecture from opposite directions.
+
+They still talk past each other. Very coarsely, one side holds that everything is a tidy table, and the other that everything is an array. I've [written about the theory](../2026-10-13_tensors-tables-four-layers/) of where that line falls. This post is the practical companion: one small question, answered in R, using whichever side is better at each step.
+
+The question: **how has the mid-February sea surface temperature around Tasmania changed since 1982?**
+
+## Start with a table
+
+NOAA's [OISST](https://www.ncei.noaa.gov/products/optimum-interpolation-sst) is a daily global sea surface temperature analysis on a quarter-degree grid. Each day is one netCDF file in a public bucket. I publish a catalog of it, a plain Parquet file with one row for each variable on each day.
+
+```{r}
+#| label: catalog
+library(dplyr)
+library(arrow)
+
+base <- paste0("https://data.source.coop/ausantarctic/ausantarctic-scratch/",
+               "oisst/oisst-v2.1-daily/")
+catalog <- read_parquet(paste0(base, "grist/catalog.parquet"))
+glimpse(catalog)
+```
+
+Finding the data is ordinary dplyr.
+
+```{r}
+#| label: days
+days <- catalog |>
+  filter(array == "sst", format(date, "%m-%d") == "02-15") |>
+  arrange(date) |>
+  mutate(k = row_number(), file = basename(source)) |>
+  select(k, date, file, source)
+days
+```
+
+Questions about the collection are table questions too. Is any day missing?
+
+```{r}
+#| label: gaps
+sst_dates <- catalog |> filter(array == "sst") |> pull(date)
+all_dates <- seq(min(sst_dates), max(sst_dates), by = "1 day")
+all_dates[!all_dates %in% sst_dates]
+```
+
+A gap is a row that isn't there. Real collections are full of this: late files, missing files, preliminary versions replaced by final ones. Filters and joins are the right tools for it.
+
+## Why not make it all a table?
+
+The tidy instinct is to keep going: one row per observation, with columns for longitude, latitude, date and temperature. Here is how many rows that needs.
+
+```{r}
+#| label: rows
+1440 * 720                      # one day
+1440 * 720 * length(sst_dates)  # the whole series
+```
+
+Size isn't the main objection, since DuckDB can cope with billions of rows. What bothers me is that the coordinates are the same million pairs repeated every day, when an origin and a step would generate them all. The table has also lost track of *neighbours*. In a grid, the next cell along is index plus one. In a long table it's a join.
+
+So I stop one step earlier. The tidy unit here is the *field*, a whole day's grid, and that is what each row of the catalog describes.
+
+## The table under the array
+
+Inside each netCDF file, the temperature grid is one compressed block of bytes. If you know which file, where the block starts and how long it is, you can fetch it with a plain web request and never open the file. Those three facts are a table as well, published beside the catalog.
+
+```{r}
+#| label: refs
+refs <- read_parquet(paste0(base, "flat/refs_sst.parquet")) |>
+  mutate(file = basename(path)) |>
+  select(file, offset, size)
+refs
+```
+
+This is what sits underneath "cloud-native arrays". Kerchunk and Icechunk's virtual chunks hold this same information, and xarray users read through it every day without seeing it. It's a tidy table, so I can join it to my days.
+
+```{r}
+#| label: join
+days <- days |>
+  left_join(refs, by = "file") |>
+  mutate(url = sub("^/vsicurl/", "", source))
+
+days |> select(k, date, offset, size)
+sum(days$size) / 1e6   # megabytes to fetch
+```
+
+## The table becomes an array
+
+[altarr](https://github.com/hypertidy/altarr) makes lazy arrays. You give it the dimensions, the size of the blocks ("chunks") the data comes in, and a function that fetches chunks. What you get back is an ordinary R numeric vector with a `dim`, with no class and no methods, whose values arrive when something asks for them.
+
+Here is the fetch function. It's handed a matrix of chunk positions, one row per chunk, counting from zero.
+
+```{r}
+#| label: fetch
+library(curl)
+library(altarr)
+
+# DEFLATE, then byte-shuffled 16-bit integers in hundredths of a degree
+decode <- function(bytes) {
+  b <- memDecompress(bytes, "gzip")
+  n <- length(b) / 2
+  v <- readBin(as.vector(t(matrix(b, n, 2))), "integer", n, size = 2,
+               endian = "little")
+  v[v == -999L] <- NA
+  v * 0.01
+}
+
+fetch <- function(chunks) {
+  want <- days[chunks[, 3] + 1, ]     # the third dimension is the row number
+  bytes <- vector("list", nrow(want))
+  pool <- new_pool()
+  lapply(seq_len(nrow(want)), function(i) {
+    range <- sprintf("%.0f-%.0f", want$offset[i],
+                     want$offset[i] + want$size[i] - 1)
+    curl_fetch_multi(want$url[i], pool = pool,
+      handle = new_handle(range = range),
+      done = function(res) {
+        stopifnot(res$status_code == 206)
+        bytes[[i]] <<- res$content
+      },
+      fail = function(msg) stop(msg))
+  })
+  multi_run(pool = pool)
+  lapply(bytes, decode)
+}
+```
+
+The line to look at is `days[chunks[, 3] + 1, ]`. **The third dimension of the array is the row number of the table.** Everything after it is transport and decoding.
+
+```{r}
+#| label: array
+options(altarr.cache_bytes = 1e9)
+lazy_sst <- function() {
+  altarr(dim = c(1440L, 720L, nrow(days)), chunk = c(1440L, 720L, 1L), fetch)
+}
+sst <- lazy_sst()
+
+dim(sst)
+is.object(sst)
+altarr_stats(sst)["fetch_calls"]   # nothing has been read yet
+```
+
+Hand-decoding bytes deserves an independent check, so here is the first day read by GDAL through terra. OISST stores south first and terra gives north first, hence the flip.
+
+```{r}
+#| label: check
+gdal <- terra::rast(days$source[1], subds = "sst")
+gdal <- matrix(terra::values(gdal), 1440)[, 720:1]
+gdal[is.nan(gdal)] <- NA
+
+all.equal(gdal, matrix(fetch(cbind(0, 0, 0))[[1]], 1440), tolerance = 1e-6)
+```
+
+## A table of keys
+
+Now some places. The grid is regular, so going from longitude and latitude to an index is arithmetic, with nothing to look up.
+
+```{r}
+#| label: points
+lon_index <- function(lon) floor((lon %% 360) / 0.25) + 1
+lat_index <- function(lat) floor((lat + 90) / 0.25) + 1
+
+places <- tribble(
+  ~place,              ~lon,   ~lat,
+  "Off Maria Island",  148.6,  -42.6,
+  "South of Tasmania", 147.0,  -46.0,
+  "Macquarie Island",  159.4,  -54.6
+)
+
+series <- tidyr::crossing(places, select(days, k, date)) |>
+  mutate(i = lon_index(lon), j = lat_index(lat))
+
+system.time(
+  series <- series |> mutate(sst = sst[cbind(i, j, k)])
+)
+series |> select(place, date, i, j, k, sst)
+altarr_stats(sst)[c("fetch_calls", "chunks_fetched")]
+```
+
+Look at `sst[cbind(i, j, k)]`, sitting inside a `mutate()`. Indexing an array by a matrix is an old and underused part of base R: each row of the matrix is a key, and you get one value back per row. That is very nearly a left join, with the array as the right-hand table and its key columns computed instead of stored.
+
+R also hands the lazy array all of those keys at once. altarr could work out which chunks were needed and fetch them together, in a single call.
+
+## A block of neighbours
+
+The original question is about a region, which is where arrays are at home. I want a box around Tasmania, for every year.
+
+```{r}
+#| label: region
+i <- lon_index(140):lon_index(154.9)
+j <- lat_index(-50):lat_index(-38.1)
+k <- days$k
+
+fresh <- lazy_sst()
+system.time(box <- altarr_extract(fresh, i, j, k))
+dim(box)
+altarr_stats(fresh)["fetch_calls"]
+```
+
+Cells shrink towards the pole, so the mean needs area weights. In array terms that is one weight per latitude, and a sum over the first two dimensions.
+
+```{r}
+#| label: mean
+lat <- -90 + (j - 0.5) * 0.25
+w <- array(rep(cos(lat * pi / 180), each = length(i)), dim(box))
+w[is.na(box)] <- NA
+
+days$mean_sst <- colSums(box * w, na.rm = TRUE, dims = 2) /
+  colSums(w, na.rm = TRUE, dims = 2)
+```
+
+The result has one number for each day, so it goes straight back into the table it came from.
+
+## Back to a table
+
+```{r}
+#| label: fig-series
+#| fig-cap: "Area-weighted mean sea surface temperature on 15 February each year, 140-155°E, 50-38°S, from NOAA OISST v2.1."
+#| fig-alt: "Line and points of regional mean sea surface temperature by year from 1982 to 2026, with a fitted straight line."
+#| fig-width: 8
+#| fig-height: 4.5
+library(ggplot2)
+ggplot(days, aes(date, mean_sst)) +
+  geom_line(colour = "grey70") +
+  geom_point() +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE) +
+  labs(x = NULL, y = "Mean SST (°C)") +
+  theme_minimal()
+```
+
+```{r}
+#| label: trend
+fit <- lm(mean_sst ~ I(as.numeric(date) / 3652.5), data = days)
+round(c(per_decade = unname(coef(fit)[2]), confint(fit)[2, ]), 2)
+```
+
+That is degrees per decade, with a 95% interval. One day a year is a thin sample, and this is an illustration, not a climate analysis.
+
+## What the layout costs
+
+I chose one day a year for a reason. OISST stores each day as a single global chunk, so reading one cell costs as much as reading the planet. For 45 days that is trivial. The full daily series at *one point* is another matter:
+
+```{r}
+#| label: cost
+sum(as.numeric(refs$size)) / 1e9   # gigabytes
+```
+
+No syntax will hide that, from either side. The reference table does let you work it out before fetching anything, with a `sum()`.
+
+## Looking over the fence
+
+If you live in tables, what I'd borrow from the array side is the idea that **a key can be computed**. When the data is dense and regular, position does the work of the join, and neighbours come free. The row can be a field, or a file, rather than a pixel.
+
+If you live in arrays, what I'd borrow from the table side is that **a collection is a table before it's a cube**. Which files exist, which are missing, which version wins: those are filters and joins, and they are much easier to answer before everything has been fitted to one grid. The chunk manifest is a table as well, so let people query it.
+
+And for R in particular, the crossing point is already built. `x[cbind(i, j, k)]` takes a table of keys to an array in one step, and R passes the whole request along.
+
+There is one loose end. I used `altarr_extract()` for the box, when the natural R is `x[i, j, k]`. That works, and gives the same answer:
+
+```{r}
+#| label: serial
+fresh <- lazy_sst()
+system.time(box2 <- fresh[i, j, k])
+identical(box, box2)
+altarr_stats(fresh)["fetch_calls"]
+```
+
+But R asks for the box one element at a time, so the chunks arrive one after another instead of together. The table-shaped question gets planned and the array-shaped one doesn't, in a language that has had arrays from the start. The fix looks small, and I've [written up what it would take](../2026-10-01_altrep-dim-no-class/).
+
+Tables to find, arrays to compute, and tables again to say what you found.
