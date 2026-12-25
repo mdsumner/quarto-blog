@@ -287,4 +287,6 @@ altarr_stats(fresh)["fetch_calls"]
 
 But R asks for the box one element at a time, so the chunks arrive one after another instead of together. The table-shaped question gets planned and the array-shaped one doesn't, in a language that has had arrays from the start. The fix looks small, and I've [written up what it would take](../2026-10-01_altrep-dim-no-class/).
 
+R has its own way of seeing this, and it hasn't yet turned that on the new array stack. This post is one attempt.
+
 Tables to find, arrays to compute, and tables again to say what you found.
